@@ -2,6 +2,11 @@
 
 All notable user-facing changes to FS25 Transaction Log are documented here.
 
+For release notes prior to 1.1.0.0, see the [GitHub releases page](https://github.com/rittermod/FS25_TransactionLog/releases).
+
+## 2.0.0.0-dev.5:
+- Fixed the transaction log not being saved with your savegame when certain other mods are installed, such as Soil Compaction.
+
 ## 2.0.0.0-dev.4:
 - Added a View button in the transaction log (Right Shift + T) that cycles the list between Individual, Day, Month, and Year - the combined views total income and expenses per day, month, or year and show each period's closing balance, so you can compare periods and spot recurring costs at a glance.
 - Changed a production's recurring running costs to record which production they came from (the where), as internal groundwork for transaction enrichment. Captured behind the scenes; not shown in the log yet, so no visible change for players.
@@ -43,6 +48,8 @@ All notable user-facing changes to FS25 Transaction Log are documented here.
 - Changed the host to record every farm's transactions and deliver each new entry only to the farm it belongs to, as internal groundwork for multiplayer. Not active yet; no change in singleplayer.
 - Changed players joining or switching farms to receive a snapshot of their farm's transaction history, so each player's log matches their own farm, as internal groundwork for multiplayer. Not active yet; no change in singleplayer.
 
----
+## 1.1.0.1:
+- Removed leftover debug loglevel setting to clean up log output.
 
-For release notes prior to 2.0.0.0, see the [GitHub releases page](https://github.com/rittermod/FS25_TransactionLog/releases).
+## 1.1.0.0:
+- Transaction Log now supports automatic CSV export on daily, monthly, or yearly intervals configurable in the in-game settings menu. Auto-exports are saved with timestamped filenames (e.g., "auto_20241209" for daily) and include transactions from the time period.

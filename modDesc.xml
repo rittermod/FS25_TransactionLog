@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8" standalone="no" ?>
-<modDesc descVersion="110">
+<modDesc descVersion="115">
     <author>Ritter</author>
-    <version>2.0.0.0-dev.4</version>
+    <version>2.0.0.0-dev.5</version>
     <iconFilename>icon_TransactionLog.dds</iconFilename>
     <title>
         <en>Transaction log</en>
@@ -25,14 +25,18 @@ Default keybinding is Right Shift + T.
 Source code and issue tracker at https://github.com/rittermod/FS25_TransactionLog
 
 
-Changelog 2.0.0.0-dev.4:
+Changelog:
+2.0.0.0-dev.5:
+- Fixed the transaction log not being saved with your savegame when certain other mods are installed, such as Soil Compaction.
+
+2.0.0.0-dev.4:
 - Added a View button in the transaction log (Right Shift + T) that cycles the list between Individual, Day, Month, and Year - the combined views total income and expenses per day, month, or year and show each period's closing balance, so you can compare periods and spot recurring costs at a glance.
 - Changed a production's recurring running costs to record which production they came from (the where), as internal groundwork for transaction enrichment. Captured behind the scenes; not shown in the log yet, so no visible change for players.
 - Changed automatic water supply for animal husbandries to record the water fill type (the what) and which husbandry the cost came from (the where), as internal groundwork for transaction enrichment. Captured behind the scenes; not shown in the log yet, so no visible change for players.
 - Fixed selling at a selling station alongside Precision Farming paying out over and over - the trailer now empties in one go and the sale is credited once. Previously the unload never finished, so the money kept being added until you drove away.
 - Fixed a zero-value transaction (e.g. a production selling a 0-value output) creating a throwaway empty batch. No change to the saved or exported log for players.
 
-Changelog 2.0.0.0-dev.3:
+2.0.0.0-dev.3:
 - Added the mechanism that will attach a transaction's subject (what) and location (where) at capture, as internal groundwork for transaction enrichment. Not active yet; no change for players.
 - Changed buying field inputs (fuel, seed, fertilizer, water, lime) at a buying station to record which input was bought as the transaction's subject, as internal groundwork for transaction enrichment. Captured behind the scenes; not shown in the log yet, so no visible change for players.
 - Changed direct sales of a production's outputs (e.g. a bakery selling bread) to record which output was sold and which production it came from, as internal groundwork for transaction enrichment. Captured behind the scenes; not shown in the log yet, so no visible change for players.
@@ -46,7 +50,7 @@ Changelog 2.0.0.0-dev.3:
 - Changed the save file and network layer to carry what a transaction was about (fill type / animal) and where it happened (placeable), as internal groundwork for upcoming transaction detail. Not populated yet; no change in singleplayer.
 - Fixed the transaction log window (Right Shift + T) and comment input failing to open when the mod loads before other Ritter mods.
 
-Changelog 2.0.0.0-dev.2:
+2.0.0.0-dev.2:
 - Added a "join a farm" hint in the log for players not in a farm, instead of an empty table.
 - Changed the transaction log so players see and export only their own farm's transactions in multiplayer.
 - Changed server-side automatic CSV exports to split per farm - one file per farm each day/month/year, so no auto-export file mixes different farms' transactions.
@@ -56,7 +60,7 @@ Changelog 2.0.0.0-dev.2:
 - Changed Add Comment and Export to be shown only to farm managers in multiplayer (workers no longer see them).
 - Fixed mod settings being saved to the wrong folder; a misnamed settings file left by an earlier version is moved to the correct place automatically when you load, with no settings lost.
 
-Changelog 2.0.0.0-dev.1:
+2.0.0.0-dev.1:
 - Added the network event layer that will carry transactions between host and clients, as internal groundwork for multiplayer. Not active yet; no change in singleplayer.
 - Changed the storage format for the 2.0 line, so transaction logs from earlier versions are not carried over (breaking change).
 - Improved transaction types and categories to display in your current game language, instead of the language they were recorded in.
@@ -66,14 +70,11 @@ Changelog 2.0.0.0-dev.1:
 - Changed the host to record every farm's transactions and deliver each new entry only to the farm it belongs to, as internal groundwork for multiplayer. Not active yet; no change in singleplayer.
 - Changed players joining or switching farms to receive a snapshot of their farm's transaction history, so each player's log matches their own farm, as internal groundwork for multiplayer. Not active yet; no change in singleplayer.
 
-Changelog 1.1.0.1:
+1.1.0.1:
 - Removed leftover debug loglevel setting to clean up log output.
 
-Changelog 1.1.0.0:
-- Transaction Log now supports automatic CSV export on daily, monthly, or yearly intervals configurable in the
-  in-game settings menu. Auto-exports are saved with timestamped filenames (e.g., "auto_20241209" for daily) 
-  and include transactions from the time period.
-
+1.1.0.0:
+- Transaction Log now supports automatic CSV export on daily, monthly, or yearly intervals configurable in the in-game settings menu. Auto-exports are saved with timestamped filenames (e.g., "auto_20241209" for daily) and include transactions from the time period.
 ]]>        </en>
     </description>
     <extraSourceFiles>
