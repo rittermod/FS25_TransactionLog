@@ -2405,10 +2405,14 @@ function RmTransactionLog.onPlayerFarmChanged(self, player)
     RmTransactionLogSync.sendSnapshotToConnection(connection, player.farmId)
 end
 
----Saves all transactions to XML file in savegame directory
-function RmTransactionLog.saveToXmlFile(self)
+---Saves all transactions to tl_transactions.xml in the folder of the save in progress.
+---@param missionInfo table the savegame being written; its savegameDirectory is this save's folder
+function RmTransactionLog.saveToXmlFile(missionInfo)
     -- Server-authority guard: only the authority owns the savegame; a client no-ops.
-    if g_server == nil then return end
+    if g_server == nil then
+        Log:trace("saveToXmlFile: not the server, skipping")
+        return
+    end
     Log:info("Saving transaction log to XML file...")
 
     -- Flush all pending batches before saving
@@ -2416,7 +2420,8 @@ function RmTransactionLog.saveToXmlFile(self)
 
     -- Always write the versioned root, even at 0 rows: the file then exists as a v2
     -- stub so a fresh v2 session never re-triggers migration on the next load.
-    local savegameFolderPath = g_currentMission.missionInfo.savegameDirectory .. "/"
+    local savegameFolderPath = missionInfo.savegameDirectory .. "/"
+    Log:debug("saveToXmlFile: writing to %s", savegameFolderPath)
     local rootKey = "RmTransactionLog"
     local xmlFile = createXMLFile(rootKey, savegameFolderPath .. "tl_transactions.xml", rootKey);
     if xmlFile == nil then
@@ -2460,6 +2465,32 @@ function RmTransactionLog.saveToXmlFile(self)
     Log:info(string.format("Saved %d transactions to tl_transactions.xml (schemaVersion=%d).",
         i, RmTransactionLog.SCHEMA_VERSION))
     delete(xmlFile);
+end
+
+RmTransactionLog.saveHookInstalled = false
+
+-- Appended to the mission-info save, so the log is written into each save's own folder even
+-- when another mod replaces the mission's saveSavegame. saveToXmlFile is looked up at call time.
+---Appends the transaction-log save to FSCareerMissionInfo.saveToXMLFile once.
+---@return boolean installed true when this call installed the hook
+function RmTransactionLog.installSaveHook()
+    if RmTransactionLog.saveHookInstalled then
+        Log:trace("installSaveHook: already installed")
+        return false
+    end
+    if type(FSCareerMissionInfo) ~= "table"
+        or type(FSCareerMissionInfo.saveToXMLFile) ~= "function"
+        or type(Utils) ~= "table"
+        or type(Utils.appendedFunction) ~= "function" then
+        Log:warning("FSCareerMissionInfo.saveToXMLFile or Utils.appendedFunction unavailable; "
+            .. "transaction log saving disabled")
+        return false
+    end
+    FSCareerMissionInfo.saveToXMLFile = Utils.appendedFunction(FSCareerMissionInfo.saveToXMLFile,
+        function(missionInfo) RmTransactionLog.saveToXmlFile(missionInfo) end)
+    RmTransactionLog.saveHookInstalled = true
+    Log:debug("Installed transaction-log save on FSCareerMissionInfo.saveToXMLFile")
+    return true
 end
 
 ---Assigns a stable id to each SURVIVING loaded row, repairing any invalid persisted
@@ -2630,8 +2661,6 @@ function RmTransactionLog.loadMap(self)
     -- must re-subscribe each load -- the same reason DAY_CHANGED lives here, not at file scope.
     g_messageCenter:subscribe(MessageType.PLAYER_FARM_CHANGED, RmTransactionLog.onPlayerFarmChanged, RmTransactionLog)
 
-    -- Append the mod's save function to the existing savegame function
-    FSBaseMission.saveSavegame = Utils.appendedFunction(FSBaseMission.saveSavegame, RmTransactionLog.saveToXmlFile)
     -- Load existing transactions from XML file
     RmTransactionLog.loadFromXMLFile()
 
@@ -2751,11 +2780,11 @@ RmTransactionLog.installBuyingStationCaptureHook()
 -- the ~hourly auto-water charge; return-preserving (updateFeeding returns a feeding factor the caller consumes).
 RmTransactionLog.installHusbandryWaterCaptureHook()
 
--- Join delivery (TL-11): append the snapshot send onto FSBaseMission.sendInitialClientState at FILE
--- scope (NOT in loadMap). A class-method hook must be appended ONCE per process; loadMap re-runs per
--- mission load, so appending there would stack a second copy on every reload. (The saveSavegame
--- append inside loadMap above is a latent duplicate-append across reloads by this same reasoning --
--- pre-existing and out of scope here; do NOT copy that placement for this new append.)
+-- Savegame persistence: write tl_transactions.xml from inside the game's save.
+RmTransactionLog.installSaveHook()
+
+-- Join delivery: append the snapshot send onto FSBaseMission.sendInitialClientState. Class-method
+-- hooks install here at file scope, not in loadMap.
 FSBaseMission.sendInitialClientState = Utils.appendedFunction(
     FSBaseMission.sendInitialClientState, RmTransactionLog.onSendInitialClientState)
 
