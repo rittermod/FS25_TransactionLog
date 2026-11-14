@@ -60,8 +60,6 @@ end
 RmTransactionLog.dir = g_currentModDirectory
 
 local Log = RmLogging.getLogger("TransactionLog")
-Log:setLevel("DEBUG") -- Uncomment to enable debug logging
--- Log:setLevel("TRACE")  -- Uncomment to enable trace logging
 
 -- Schema version stamped on the root of the persisted transaction file. Bumped to
 -- 2 for the key-based storage model (snapshot money-type keys, resolve on display).
