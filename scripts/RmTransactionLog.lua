@@ -30,18 +30,15 @@ RmTransactionLog.previousDate = nil          -- Format: "YYYY-MM-DD"
 RmTransactionLog.previousCalendarMonth = nil -- Format: "YYYY-MM"
 RmTransactionLog.previousCalendarYear = nil  -- Format: "YYYY"
 
--- Pending-context holder (TL-19; extended TL-36): a synchronous set/consume-once channel that hands a
--- subject (WHAT) and a location (WHERE) from a call-site into the universal Farm.changeBalance sink,
--- which sees only farm / amount / moneyType. A call-site capture hook (a prepend, or a return-preserving
--- overwrite where the site's return is load-bearing) sets these IMMEDIATELY before the
--- intended addMoney; changeFarmBalance consumes them once at entry (clearing all FIVE) and threads them
--- into BOTH the DIRECT logTransaction record AND (TL-22) the batchable addToBatch call. Storage is FIVE
--- scalar module fields behind a RECORD-shaped API (TL-36 decision 2a): setPendingContext(context) reads
--- context.<field>, consumePendingContext() RETURNS a record + clears the scalars. Default nil; set on the
--- authority only (setPendingContext is g_server-guarded). SellingStation sales (subject TL-26, location
--- TL-25), animal trades (TL-23), shop buy/sell (TL-24), production direct-sells (subject + location,
--- TL-28), and BuyingStation input purchases (subject, TL-27) set context via capture hooks; the deferred
--- FillTrigger / AI-helper input paths (TL-44) still record no subject.
+-- Pending-context holder: a synchronous set/consume-once channel that hands a subject (WHAT) and a
+-- location (WHERE) from a call-site into the Farm.changeBalance sink, which sees only farm / amount /
+-- moneyType. A capture hook sets these immediately before the intended credit; changeFarmBalance consumes
+-- them once at entry (clearing all five) and threads them into both the direct logTransaction record and
+-- the batchable addToBatch call. Storage is five scalar fields behind a record-shaped API:
+-- setPendingContext(context) reads context.<field>, consumePendingContext() returns a record and clears
+-- the scalars. Set on the authority only (setPendingContext is g_server-guarded). Selling-station sales,
+-- animal trades, shop buy/sell, production direct-sells and buying-station purchases set context via
+-- capture hooks; fill-trigger and AI-helper input paths record no subject.
 RmTransactionLog.pendingSubjectId = nil    -- best-effort key: fillType/animal name, store-item xmlFilename, or nil (verbatim)
 RmTransactionLog.pendingSubjectName = nil  -- always-set display snapshot (capture-hook contract; verbatim)
 RmTransactionLog.pendingSubjectKind = nil  -- open-vocab kind: fillType/animal/storeItem seeds (verbatim)
@@ -79,7 +76,7 @@ RmTransactionLog.SCHEMA_VERSION = 2
 RmTransactionLog.nextTransactionId = 1
 
 -- Lazily-built map from a money type's runtime id to its MoneyType constant name
--- (e.g. 60 -> "VEHICLE_RUNNING_COSTS"). Built on first capture, post-registration.
+-- (e.g. MoneyType.VEHICLE_RUNNING_COSTS's id -> "VEHICLE_RUNNING_COSTS"). Built on first capture.
 RmTransactionLog.moneyTypeConstantById = nil
 
 -- ============================================================
@@ -315,14 +312,11 @@ function RmTransactionLog.logTransaction(record)
         tostring(transaction.constant), transaction.currentFarmBalance))
     Log:trace("Transaction table size: %d", #RmTransactionLog.transactions)
 
-    -- Single sync trigger (TL-10): once the row is in the master list, deliver it to ONLY the
-    -- owning farm's remote clients. This is the ONE place sync fires -- it covers direct inserts
-    -- AND batched-at-flush rows alike, since flushBatch routes every collapsed row back through
-    -- logTransaction (one send per final row, so batching still reduces event volume). sendToFarm
-    -- guards internally, so this is a clean no-op on a client, on a bad farmId, or on a nil
-    -- mission. In singleplayer this DOES run (the host is the authority) but delivers nothing --
-    -- the client list is empty and the native send skips the host loopback -- so SP is behaviorally
-    -- unchanged; real cross-client delivery begins only when the MP flag flips at TL-12.
+    -- Single sync trigger: once the row is in the master list, deliver it to ONLY the owning farm's
+    -- remote clients. This is the one place sync fires - it covers direct inserts and batched rows
+    -- alike, since flushBatch routes every collapsed row back through logTransaction. sendToFarm
+    -- guards internally, so this is a no-op on a client, on a bad farmId, or with no mission. In
+    -- singleplayer it runs but delivers nothing (no remote clients), so SP is unchanged.
     RmTransactionLogSync.sendToFarm(transaction.farmId, RmAddTransactionEvent.new(transaction))
 end
 
@@ -389,12 +383,10 @@ function RmTransactionLog.applyCommentById(id, comment)
     return true
 end
 
----Whether the LOCAL player may manage this farm - the Add Comment / Export button gate. Delegates
----to the verified engine permission check with NO connection / farmId, which resolves the local
----player: on SP + listen-host (getIsServer() and connection == nil) it short-circuits true, else it
----returns player.isFarmManager or the "farmManager" permission flag. So SP is unchanged (always a
----manager) and a pure client's workers are gated out. NEVER Farm:isUserFarmManager (it always
----returns false, so it cannot report manager status). Nil-safe for teardown / headless (no mission -> not a manager).
+---Whether the LOCAL player may manage this farm - the Add Comment / Export button gate. Uses the
+---engine permission check with no connection / farmId, which resolves the local player: SP and a
+---listen-host always count as manager, a pure client's workers are gated out. Do not use
+---Farm:isUserFarmManager; it does not report manager status. Nil-safe for teardown / headless.
 ---@return boolean isManager
 function RmTransactionLog.isLocalPlayerFarmManager()
     if g_currentMission == nil then
@@ -403,13 +395,12 @@ function RmTransactionLog.isLocalPlayerFarmManager()
     return g_currentMission:getHasPlayerPermission("farmManager")
 end
 
----Whether the LOCAL player is an admin (master user) - the Clear Log button gate (TL-15). This is the
----exact `isAdmin` idiom the settings frame already uses inline (getIsServer() or isMasterUser), extracted
----to one seam the GUI + tests share. On SP + listen-host getIsServer() is true, so the host is always an
----admin (no SP regression); a pure client's non-admins gate out. Returns a STRICT boolean (`== true`
----normalizes a nil isMasterUser, which setVisible needs). Nil-safe for teardown / headless (no mission ->
----not an admin). Deliberately asymmetric with isLocalPlayerFarmManager: a whole-log clear is a master-user
----(admin) action across ALL farms, not a per-farm manager action (decision 1).
+---Whether the LOCAL player is an admin (master user) - the Clear Log button gate. The same `isAdmin` idiom
+---the settings frame uses inline (getIsServer() or isMasterUser), extracted to one seam the GUI and tests
+---share. The SP / listen-host host is always an admin; a pure client's non-admins gate out. Returns a strict
+---boolean (`== true` normalizes a nil isMasterUser, which setVisible needs). Nil-safe for teardown /
+---headless. Deliberately asymmetric with isLocalPlayerFarmManager: a whole-log clear is an admin action
+---across all farms, not a per-farm manager action.
 ---@return boolean isAdmin
 function RmTransactionLog.isLocalPlayerAdmin()
     if g_currentMission == nil then
@@ -420,12 +411,10 @@ end
 
 ---Repaint the transaction-log frame when it is open, so an applied comment shows without a reopen.
 ---Best-effort and headless-safe: a no-op before the frame instance exists or when the log is closed.
----Gated on the frame's own `isLogOpen` flag (set in onOpen / cleared in onClose), NOT on
----`g_gui.currentGuiName` - showing a `MessageDialog` via `showDialog` updates `currentDialogName`,
----not `currentGuiName` (only a full-screen change sets that), so a name check would never match and
----the refresh would be dead. The flag is also robust to a comment dialog layered on top. The editing
----client's own repaint is ALSO guaranteed by the GUI callback's reloadData; this additionally covers
----a farm member who receives the server's broadcast with the log already open.
+---Gated on the frame's own `isLogOpen` flag (set in onOpen / cleared in onClose), not on
+---`g_gui.currentGuiName`, which a name check cannot reliably match to this frame. The flag also covers
+---a comment dialog layered on top. The editing client already repaints via the GUI callback's
+---reloadData; this covers a farm member who receives the server's broadcast with the log open.
 function RmTransactionLog.refreshOpenLog()
     local frame = RmTransactionLogFrame ~= nil and RmTransactionLogFrame.INSTANCE or nil
     if frame ~= nil and frame.isLogOpen and frame.refreshData ~= nil then
@@ -543,21 +532,17 @@ end
 -- re-source or a test) never stacks a second wrap on the shared SellingStation.sellFillType chain.
 RmTransactionLog.sellFillTypeHookInstalled = false
 
----Resolve a selling station's WHERE (location) to an owning-placeable id + display-name snapshot. PURE and
----RAISE-FREE BY CONSTRUCTION -- this runs inside the sellFillType capture wrap, and a raise there would
----prevent the real sale -- so every access is type()-guarded and there is NO pcall. Returns two VALUE snapshots:
----plain strings copied at call time, retaining NO reference to the placeable, so a placeable deleted before
----the batch flush cannot cause a stale deref. No globals, no g_server read. The four load-bearing guards:
----  1. OUTER: a non-table sellingStation returns nil, nil (indexing .owningPlaceable would otherwise raise).
----  2. locationId: owningPlaceable:getUniqueId() ONLY when the placeable AND its getUniqueId are present;
----     kept only when a non-empty string (nil/"" for a runtime-placed, not-yet-saved placeable).
----  3. locationName primary (station label): sellingStation:getName() ONLY when getName AND the placeable
----     AND placeable.getName are all present -- calling getName() on some stations can dereference the
----     owning placeable, so without a present placeable (and its getName) it could raise and break the
----     sale. Kept only when a non-empty string.
----  4. locationName fallback (placeable name): when the primary yielded nil, owningPlaceable:getName()
----     (placeable + getName guarded), kept only when a non-empty string. This deliberately surfaces the
----     placeable's own name even when the station label came back empty -- benign and more informative (spec Ask First).
+---Resolve a selling station's WHERE (location) to an owning-placeable id + display-name snapshot. Pure and
+---raise-free by construction - it runs inside the sellFillType capture wrap, where a raise would prevent the
+---sale - so every access is type()-guarded and there is no pcall. Returns two plain-string snapshots with no
+---reference to the placeable, so a placeable deleted before the batch flush cannot cause a stale deref.
+---  1. A non-table sellingStation returns nil, nil.
+---  2. locationId: owningPlaceable:getUniqueId() only when present; kept only when a non-empty string
+---     (nil/"" for a runtime-placed, not-yet-saved placeable).
+---  3. locationName primary (station label): sellingStation:getName() only when the placeable and its
+---     getName are present, since a station's getName() can raise without them. Non-empty strings only.
+---  4. locationName fallback: owningPlaceable:getName() (guarded), non-empty strings only; it surfaces the
+---     placeable's name even when the station label came back empty.
 ---@param sellingStation table|nil the SellingStation instance
 ---@return string|nil locationId the owning placeable's uniqueId (nil when absent / not-yet-saved / empty)
 ---@return string|nil locationName the station label, else the placeable name, else nil
@@ -577,8 +562,8 @@ function RmTransactionLog.resolveSellingStationLocation(sellingStation)
     end
 
     local locationName = nil
-    -- Primary: the station's own label. Calling getName() on some stations can dereference the owning
-    -- placeable, so BOTH the placeable and its getName must be present before the call, to stay raise-free.
+    -- Primary: the station's own label. A station's getName() can raise without its owning placeable, so
+    -- both the placeable and its getName must be present before the call, to stay raise-free.
     if type(sellingStation.getName) == "function" and placeableIsTable
         and type(placeable.getName) == "function" then
         local name = sellingStation:getName()
@@ -597,34 +582,28 @@ function RmTransactionLog.resolveSellingStationLocation(sellingStation)
     return locationId, locationName
 end
 
----Capture callback for SellingStation.sellFillType, invoked by wrapSellFillType BEFORE the base runs:
----resolve the sold fillType (WHAT) AND the station's location (WHERE) TOGETHER, and stash them as ONE pending
----context for the money credit that follows in the same synchronous stack. Subject and location are two
----ORTHOGONAL dimensions captured at the same site (self IS the station), folded into ONE setPendingContext
----because a second call would clobber the first (TL-25). The signature mirrors sellFillType's params so
----fillTypeIndex is read positionally (4th incl. self); sellingStation (self) is now USED (TL-25) to resolve
----the location. PURE capture: it arms context and returns nothing -- the return path belongs to
----wrapSellFillType, which forwards the base's own return (TL-51). Server-authority is enforced ONCE, at
----setPendingContext (g_server-guarded) - deliberately NO duplicate g_server guard here, so a client-side
----capture is a harmless read that no-ops at the setter. RAISE-FREE: every read is type()-guarded
----(no pcall), because a raise here would prevent the real sale. The two dimensions degrade
----INDEPENDENTLY: an unresolvable fillType (nil index, absent/methodless g_fillTypeManager, non-table desc)
----leaves the subject nil WITHOUT dropping the location, and a placeable-less station leaves the location nil
----without dropping the subject; a nil name/title/id nil-normalizes downstream. Past the farmId leak guard
----the callback ALWAYS sets once (subject and/or location, possibly all-nil) -- an all-nil set is harmless:
----changeFarmBalance consumes+clears on every authoritative call, so it behaves exactly like no set.
----@param sellingStation table|nil the SellingStation instance (TL-25: read for location via resolveSellingStationLocation)
+---Capture callback for SellingStation.sellFillType, invoked by wrapSellFillType before the base runs:
+---resolve the sold fillType (WHAT) and the station's location (WHERE) together and stash them as one pending
+---context for the money credit that follows in the same synchronous stack - one setPendingContext call, since
+---a second would clobber the first. The signature mirrors sellFillType's params, so fillTypeIndex is read
+---positionally (4th incl. self). Pure capture: it arms context and returns nothing; wrapSellFillType owns the
+---return path. Server authority is enforced once, at setPendingContext (g_server-guarded), so a client-side
+---capture is a harmless read. Raise-free: every read is type()-guarded (no pcall), since a raise here would
+---prevent the sale. The two dimensions degrade independently: an unresolvable fillType leaves the subject nil
+---without dropping the location, and a placeable-less station leaves the location nil without dropping the
+---subject. Past the farmId leak guard the callback always sets once (possibly all-nil), which is harmless:
+---changeFarmBalance consumes and clears on every authoritative call.
+---@param sellingStation table|nil the SellingStation instance (read for location via resolveSellingStationLocation)
 ---@param farmId number|nil the selling farm's id
 ---@param fillDelta number|nil the amount sold (unused here; present to mirror the signature)
 ---@param fillTypeIndex number|nil the sold fillType's runtime index
 function RmTransactionLog.captureSellFillTypeContext(sellingStation, farmId, fillDelta, fillTypeIndex, ...)
     Log:trace("captureSellFillTypeContext: farmId=%s fillTypeIndex=%s",
         tostring(farmId), tostring(fillTypeIndex))
-    -- Leak guard (SOLE early-return): addMoney credits changeBalance for amount 0 (a zero-price sale is
-    -- consumed normally), but EARLY-RETURNS without changeBalance when farmId is 0 (spectator) or the farm
-    -- is unknown. A context set for such a sale -- subject OR location -- would never be consumed and would
-    -- leak onto the NEXT server transaction, so skip when farmId is nil/0. (A nonzero-but-unknown farmId is
-    -- a bounded, self-healing residual: the next capture-hook sale overwrites the holder.)
+    -- Leak guard (sole early return): a sale for farm 0 (spectator) or an unknown farm credits no money, so a
+    -- context set for it (subject or location) would leak onto the next server transaction; skip when farmId
+    -- is nil/0. No amount guard: a zero-price sale still consumes the context. (A nonzero-but-unknown farmId
+    -- is a bounded, self-healing residual: the next capture-hook sale overwrites the holder.)
     if farmId == nil or farmId == 0 then
         Log:trace("  skipped: nil/0 farmId (leak guard)")
         return
@@ -663,22 +642,14 @@ function RmTransactionLog.captureSellFillTypeContext(sellingStation, farmId, fil
     })
 end
 
----overwrittenFunction adapter for SellingStation.sellFillType. Arms the sold-fillType subject + the station
----location (via the pure captureSellFillTypeContext) BEFORE the base runs, then forwards to superFunc and
----RETURNS its result UNCHANGED. overwrittenFunction (NOT prependedFunction) is REQUIRED here: sellFillType
----returns the sale price, and a return-discarding wrapper hands nil to whatever reads it. No plain CALLER of
----sellFillType consumes that return -- but a WRAPPER does: Precision Farming (a mod GIANTS ships with the
----game, enabled per savegame, not an optional add-on) overwrites the same method, reads what the layer below
----returns and scales it, so it does arithmetic on nil and RAISES. The observed result: the money is credited
----again and again while the trailer never empties -- the raise lands after the sale has already been paid but
----before the unload completes, so the unload is retried every tick and paid again each time (reported
----in-game on 2.0.0.0-dev.3). Lesson for the next hook: deciding prepend-vs-wrap by
----checking only whether a CALLER assigns the return is not sufficient -- a wrapper registered on the method is
----a consumer too, and it does not look like a call site. A bare Utils.prependedFunction does not
----preserve the wrapped function's return; Utils.overwrittenFunction lets us return the base's result
----unchanged. Arming is a harmless side effect; the return path is TRANSPARENT -- nothing is normalized and
----ALL return values are forwarded (a tail call), so a wrapper stacked above us sees exactly what the base
----returned. RUNTIME CAPTURE SEMANTICS ARE UNCHANGED from the earlier prepend; only the return path changed.
+---overwrittenFunction adapter for SellingStation.sellFillType. Arms the sold-fillType subject and the station
+---location (via captureSellFillTypeContext) before the base runs, then forwards to superFunc and returns its
+---result unchanged. overwrittenFunction, not prependedFunction, is required: sellFillType returns the sale
+---price, and another mod's wrapper on the same method (e.g. Precision Farming) does arithmetic on it. Handed
+---nil, it raises after the sale is paid but before the unload completes, so the unload is retried and paid
+---again every tick (reported in-game). Lesson for the next hook: a wrapper on the method consumes its return
+---too, even when no caller assigns it. The return path is transparent: all return values are forwarded (a
+---tail call), so a wrapper stacked above us sees exactly what the base returned.
 ---@param self table the SellingStation instance
 ---@param superFunc function the base sellFillType
 ---@return number|nil price the base's sale price, forwarded unchanged (all return values forwarded)
@@ -768,19 +739,14 @@ function RmTransactionLog.resolveAnimalSubjectContext(subTypeIndex)
     }
 end
 
----Prepend callback for AnimalBuyEvent.run: resolve the bought animal's subType (event.subTypeIndex) and
----stash it as the pending subject for the money credit that follows in the same synchronous stack.
----Utils.prependedFunction forwards the hooked call's args to this callback, so `event` is the
----AnimalBuyEvent instance (the hooked self) and `connection` is the passed-through connection.
----Empty-degrades (sets NO context, never raises) on a non-table event or an unresolvable subtype (incl.
----the server-to-client REPLY event, which
----carries only errorCode -> nil subTypeIndex). Server-authority is enforced ONCE at setPendingContext
----(g_server-guarded) - deliberately NO duplicate g_server guard here (TL-36 single-guard-point contract).
----On a server-REJECTED trade (the base validate fails AFTER this prepend set context) run returns without
----addMoney, so the set subject leaks onto the NEXT authoritative changeBalance - an ACCEPTED, bounded,
----self-healing residual (farmId is not a run param, so TL-26's farmId guard is unavailable; see the spec
----Design Notes). Do NOT "fix" this by hooking addAnimals/changeNumAnimals - those fire in non-monetary
----contexts (loading/birth/transport) and leak WORSE.
+---Prepend callback for AnimalBuyEvent.run: resolve the bought animal's subType (event.subTypeIndex) and stash
+---it as the pending subject for the money credit that follows in the same synchronous stack. `event` is the
+---hooked AnimalBuyEvent and `connection` the passed-through connection. Sets no context (never raises) on a
+---non-table event or an unresolvable subtype, which includes the server-to-client reply event. Server
+---authority is enforced once, at setPendingContext; no duplicate g_server guard here. A rejected trade credits
+---no money, so the set subject leaks onto the next authoritative changeBalance - an accepted, bounded,
+---self-healing residual (farmId is not a run param, so no farmId guard is possible). Do not hook
+---changeNumAnimals instead (it also fires on moves with no money) or addAnimals (no narrower than this).
 ---@param event table the AnimalBuyEvent instance (the hooked self, forwarded by prependedFunction)
 ---@param connection table|nil the network connection (unused; forwarded by prependedFunction)
 function RmTransactionLog.captureAnimalBuyContext(event, connection, ...)
@@ -796,15 +762,11 @@ end
 
 ---Prepend callback for AnimalSellEvent.run: resolve the sold animal via its cluster
 ---(event.object:getClusterById(event.clusterId).subTypeIndex) and stash it as the pending subject for the
----money credit. Utils.prependedFunction forwards the hooked call's args, so `event` is the AnimalSellEvent
----instance (the hooked self). Empty-degrades (NO context, no raise) on a
----non-table event/object, a missing getClusterById, a nil clusterId, a nil/non-table cluster, or a
----non-number subtype (incl. the reply event, whose object is nil). getClusterById returns nil (not a
----raise) for an unknown/stale clusterId, so a sold-out-from-under race degrades cleanly via the
----nil-cluster guard; and because the base sell already resolves the cluster before crediting, this prepend
----adds NO new crash path even for a malformed input. The same ACCEPTED failed/raced-trade subject leak as
----the buy callback applies (bounded + self-healing; see the buy docstring + spec Design Notes). No
----duplicate g_server guard (authority is at setPendingContext).
+---money credit. `event` is the hooked AnimalSellEvent. Sets no context (never raises) on a non-table
+---event/object, a missing getClusterById, a nil clusterId, a nil/non-table cluster, or a non-number subtype
+---(incl. the reply event), so a sold-out-from-under race degrades cleanly via the nil-cluster guard. The
+---same accepted rejected/raced-trade subject leak as the buy callback applies. No duplicate g_server guard
+---(authority is at setPendingContext).
 ---@param event table the AnimalSellEvent instance (the hooked self, forwarded by prependedFunction)
 ---@param connection table|nil the network connection (unused; forwarded by prependedFunction)
 function RmTransactionLog.captureAnimalSellContext(event, connection, ...)
@@ -864,16 +826,12 @@ function RmTransactionLog.installAnimalTradeCaptureHooks()
 end
 
 -- ============================================================
--- Shop buy/sell subject capture (TL-24): the mod's SECOND prepend site-group. Reads the bought/sold store
--- item off the six base-game shop entry points BEFORE the engine credits the money, resolves it to
--- {subjectId=storeItem.xmlFilename, subjectName=<display>, subjectKind="storeItem"}, and stashes it via
--- setPendingContext so the already-appended changeFarmBalance consumes it and the resulting row carries the
--- item. FIVE statistics are non-batchable (newVehiclesCost / soldVehicles / soldBuildings / newHandtoolsCost
--- / soldHandtools -> DIRECT path); the placeable BUY statistic constructionCost IS batchable (it is shared
--- with landscaping), so that one path rides the TL-22/36 context-threaded batch and its flushed row carries
--- the subject. Either way changeFarmBalance threads the consumed context onward, so no batcher change is in
--- scope. Location stays nil for shop buy/sell (shop purchases have no station self; TL-25's location capture
--- covers selling-station sales only). ProductionPoint direct-sell captures subject + location in TL-28.
+-- Shop buy/sell subject capture: reads the bought/sold store item at the shop buy and sell entry points
+-- before the money is credited, resolves it to {subjectId=storeItem.xmlFilename, subjectName=<display>,
+-- subjectKind="storeItem"}, and stashes it via setPendingContext so changeFarmBalance consumes it and the
+-- row carries the item. Vehicle and hand-tool buys/sells and placeable sells log directly; a placeable buy
+-- posts as constructionCost, which is batchable (shared with landscaping), so its flushed row carries the
+-- subject. Location stays nil for shop buy/sell (no station is involved).
 -- ============================================================
 
 -- Per-target one-shot install guards (one per shop entry point): each is set true once its prepend is
@@ -912,18 +870,14 @@ function RmTransactionLog.buildStoreItemSubject(storeItem, displayNameOverride)
     }
 end
 
----Prepend callback for the three shop BUY entry points (BuyVehicleData / BuyPlaceableData / BuyHandToolData
----onBought). Utils.prependedFunction forwards the hooked call's args, so `buyData` is the Buy*Data instance
----(the hooked self). Reads buyData.storeItem into the pending subject for the money credit that follows in
----the same synchronous stack. Sets NO context (and never raises) when: the self is not a table; the owning
----farm is nil/0 (spectator/unknown -- addMoney early-returns without changeBalance, so a set context would
----leak onto the NEXT transaction; mirrors the TL-26 farmId guard); the buy is isFreeOfCharge (a
----mission/tutorial grant fires no addMoney); or leaseVehicle is set (leasing is a NOT-enrichable category --
----the LEASING_COSTS row stays unenriched; the field is nil on the non-vehicle Buy*Data, which is correctly
----falsy). Server-authority is enforced ONCE at setPendingContext (g_server-guarded) - NO duplicate guard
----here. Residual: if the acquisition does not complete (a canceled/failed load), no money credit follows
----and this prepend cannot detect that, so the armed context leaks to the next changeBalance -- an ACCEPTED,
----bounded, self-healing residual (see spec Design Notes).
+---Prepend callback for the shop BUY entry points (the Buy*Data onBought methods). `buyData` is the hooked
+---Buy*Data instance. Reads buyData.storeItem into the pending subject for the money credit that follows in
+---the same synchronous stack. Sets no context (never raises) when: the self is not a table; the owning farm
+---is nil/0 (spectator/unknown - no money is credited, so a set context would leak onto the next
+---transaction); the buy is isFreeOfCharge (a grant credits no money); or leaseVehicle is set (leasing rows
+---stay unenriched; the field is nil on non-vehicle Buy*Data, which is correctly falsy). Server authority is
+---enforced once, at setPendingContext. Residual: if the acquisition does not complete, no credit follows and
+---the armed context leaks to the next changeBalance - an accepted, bounded, self-healing residual.
 ---@param buyData table the Buy*Data instance (the hooked self, forwarded by prependedFunction)
 function RmTransactionLog.captureBoughtStoreItemContext(buyData, ...)
     if type(buyData) ~= "table" or buyData.ownerFarmId == nil or buyData.ownerFarmId == 0
@@ -940,12 +894,10 @@ end
 
 ---Shared SELL adapter for a runtime object that exposes getName() + configFileName (a vehicle or hand
 ---tool). Resolves the display name via getName() and the stable key via the store item behind
----configFileName (g_storeManager:getItemByXMLFilename lowercases internally, so a mixed-case configFileName
----resolves). The mod's OWN accesses are type-/callability-guarded (getName presence, g_storeManager
----presence, configFileName is a string) so a renamed/absent method or a drifted field degrades to a
----partial/no subject in mod code, never a raise. NOTE: the never-raise guarantee covers the mod's OWN
----accesses; a base-game getName() that is present but itself raises is the engine's contract, outside the
----mod's degrade scope (it does not, in normal server-side selling). Local: the two sell callbacks delegate here.
+---configFileName (the lookup is case-insensitive, so a mixed-case configFileName resolves). The mod's own
+---accesses are type-/callability-guarded, so a renamed/absent method or a drifted field degrades to a
+---partial/no subject, never a raise. A getName() that is present but itself raises is outside this degrade
+---scope. Local: the two sell callbacks delegate here.
 ---@param obj table|nil the sold runtime object (event.vehicle / event.handTool)
 local function captureSoldConfigObjectContext(obj)
     if type(obj) ~= "table" then
@@ -953,8 +905,8 @@ local function captureSoldConfigObjectContext(obj)
     end
     local name = (type(obj.getName) == "function" and obj:getName()) or nil
     local storeItem = nil
-    -- Guard configFileName is a string BEFORE the lookup: getItemByXMLFilename -> string.lower would raise
-    -- on a non-string/non-number drifted value, so fail closed in mod code rather than lean on engine tolerance.
+    -- Guard configFileName is a string BEFORE the lookup: a non-string value could raise inside it, so fail
+    -- closed in mod code rather than rely on the lookup's tolerance.
     if type(obj.configFileName) == "string" and type(g_storeManager) == "table"
         and type(g_storeManager.getItemByXMLFilename) == "function" then
         storeItem = g_storeManager:getItemByXMLFilename(obj.configFileName)
@@ -965,37 +917,30 @@ local function captureSoldConfigObjectContext(obj)
     end
 end
 
----Prepend callback for SellVehicleEvent.run: capture the sold vehicle (event.vehicle) as the subject.
----prependedFunction forwards the hooked args, so `event` is the SellVehicleEvent instance. Delegates to the
----shared config-object adapter. Empty-degrades (NO context, no raise) on a non-table event or a nil vehicle
----(incl. the server-to-client REPLY event, whose vehicle is nil). The dominant SELL leak is the in-run
----validation gate (permission / in-use) that a prepend cannot reach -- an ACCEPTED, bounded, self-healing
----event-hook residual (sibling to the TL-23 animal-sell leak; see spec Design Notes). No duplicate g_server
----guard (authority at setPendingContext).
+---Prepend callback for SellVehicleEvent.run: capture the sold vehicle (event.vehicle) as the subject via the
+---shared config-object adapter. `event` is the hooked SellVehicleEvent. Sets no context (never raises) on a
+---non-table event or a nil vehicle (incl. the server-to-client reply event). A sale the server rejects (for
+---example on permission, or a vehicle in use) credits no money, and a prepend cannot see that rejection - an
+---accepted, bounded, self-healing residual, like the animal-sell leak. No duplicate g_server guard.
 ---@param event table the SellVehicleEvent instance (the hooked self, forwarded by prependedFunction)
 function RmTransactionLog.captureSoldVehicleContext(event, ...)
     captureSoldConfigObjectContext(type(event) == "table" and event.vehicle or nil)
 end
 
----Prepend callback for SellHandToolEvent.run: capture the sold hand tool (event.handTool). Mirrors the
----vehicle sell via the shared adapter. Empty-degrades (NO context, no raise) on a non-table event or a nil
----handTool (incl. the reply event). Same accepted validation-gate leak + single-guard-point contract as the
----vehicle sell.
+---Prepend callback for SellHandToolEvent.run: capture the sold hand tool (event.handTool) via the shared
+---adapter. Sets no context (never raises) on a non-table event or a nil handTool. Same accepted
+---rejected-sale leak and single-guard-point contract as the vehicle sell.
 ---@param event table the SellHandToolEvent instance (the hooked self, forwarded by prependedFunction)
 function RmTransactionLog.captureSoldHandToolContext(event, ...)
     captureSoldConfigObjectContext(type(event) == "table" and event.handTool or nil)
 end
 
 ---Prepend callback for SellPlaceableEvent.run: capture the sold placeable via its store item
----(event.placeable.storeItem) -- NOT placeable:getName() (the usually-nil player custom name; location for
----shop sales is out of TL-25's selling-station scope). prependedFunction forwards the hooked args, so `event` is the SellPlaceableEvent
----instance. Empty-degrades (NO context, no raise) on a non-table event, a nil placeable (incl. the reply
----event), or a nil/absent storeItem. Also SKIPS a forFree sale (event.forFree): a free sale has no money
----change, so arming the subject would leak it onto the NEXT changeBalance (e.g. a landscaping
----constructionCost row when a free removal precedes a terrain edit). event.forFree is a field on the event
----we prepend -- the sell-side mirror of the buy callback's isFreeOfCharge skip, NOT a tighter post-validation
----seam. The permission / in-use validation-gate leak (decided inside run, unreachable from a prepend) remains
----the accepted, bounded, self-healing residual.
+---(event.placeable.storeItem), not placeable:getName() (usually a nil player custom name). `event` is the
+---hooked SellPlaceableEvent. Sets no context (never raises) on a non-table event, a nil placeable, or a
+---nil/absent storeItem. Also skips a free sale (event.forFree): it credits no money, so an armed subject would
+---leak onto the next changeBalance (e.g. a landscaping constructionCost row after a free removal). A sale the
+---server rejects (permission / in use) remains the accepted, bounded, self-healing residual.
 ---@param event table the SellPlaceableEvent instance (the hooked self, forwarded by prependedFunction)
 function RmTransactionLog.captureSoldPlaceableContext(event, ...)
     if type(event) ~= "table" or event.forFree then
@@ -1024,15 +969,12 @@ local SHOP_HOOK_TARGETS = {
     { className = "SellPlaceableEvent", method = "run",      callback = "captureSoldPlaceableContext",   flag = "sellPlaceableHookInstalled", label = "sold-placeable" },
 }
 
----Install the six shop buy/sell prepends ONCE, at file scope. Idempotent + PER-TARGET presence-guarded:
----each target is wrapped only when its class + method exist AND that target's flag is unset, then its flag
----is set. A re-call wraps any not-yet-wrapped present target (a target absent at first call but present
----later is still wrapped - NO permanent lockout). Logs a WARNING per absent target (empty-degrade: the mod
----still loads; that shop path just records a nil subject). Reads each class from _G at call time so the
----no-lockout re-wrap sees a late-registered class. In practice all six targets are CORE base-game globals
----defined during engine script load (before any mod's extraSourceFiles), so they are always present at the
----single file-scope install call and the no-lockout re-wrap is defensive insurance (mirrors the TL-23
----installer, which is likewise called once).
+---Install the shop buy/sell prepends ONCE, at file scope. Idempotent and per-target presence-guarded: each
+---target is wrapped only when its class + method exist and its flag is unset, then its flag is set. A
+---re-call wraps any not-yet-wrapped present target, so there is no permanent lockout. Logs a WARNING per
+---absent target (the mod still loads; that shop path records a nil subject). Reads each class from _G at
+---call time so a re-call sees a late-registered class. The targets are expected to exist at the file-scope
+---install call, so the re-wrap is defensive insurance.
 ---@return boolean installedThisCall true if this call wrapped at least one prepend, false otherwise
 function RmTransactionLog.installShopSubjectHooks()
     local installedAny = false
@@ -1056,15 +998,14 @@ function RmTransactionLog.installShopSubjectHooks()
 end
 
 -- ============================================================
--- Production direct-sell subject + location capture (TL-28): the mod's FIRST overwrite site-group. When a
--- production sells its outputs directly, each output is credited separately (one credit per output), so a
--- single prepend (which arms the pending holder once, up front) can only tag the first credit. Instead we
--- OVERWRITE the two direct-sell functions and reimplement their observable payout
--- behavior, adding exactly one behavior: arm each iteration's own output as the subject (WHAT) and the
--- production as the location (WHERE) immediately before that iteration's credit, so the already-appended
--- changeFarmBalance consumes the right context per row. This is a full reimplementation (superFunc is
--- unused); only the mod-owned resolve/arm helpers below are raise-free, while the reproduced economic reads
--- (fill-type category, per-liter price) intentionally carry the same runtime assumptions as the base game.
+-- Production direct-sell subject + location capture: when a production sells its outputs directly, each
+-- output is credited separately, so a single prepend (which arms the holder once, up front) could only tag
+-- the first credit. Instead we overwrite the two direct-sell functions and reimplement their observable
+-- payout behavior, adding one behavior: arm each output as the subject (WHAT) and the production as the
+-- location (WHERE) immediately before that output's credit, so changeFarmBalance consumes the right context
+-- per row. superFunc is unused; only the mod-owned resolve/arm helpers are raise-free, while the reproduced
+-- economic reads (fill-type category, per-liter price) are deliberately not hardened, matching the unmodded
+-- payout.
 -- ============================================================
 
 -- Per-target one-shot install guards, one per overwritten function. A target absent (or with a drifted
@@ -1073,16 +1014,13 @@ end
 RmTransactionLog.productionUpdateSoldHookInstalled = false
 RmTransactionLog.productionDirectSellHookInstalled = false
 
----Resolve a production's WHERE (location) to its owning-placeable id + a display-name snapshot. PURE and
----RAISE-FREE BY CONSTRUCTION -- this runs inside an overwritten payout function, so a raise here would
----break the sale -- so every access is type()/callability-guarded and there is NO pcall. Returns two plain
----string snapshots copied at call time (retaining no reference to the placeable), so a placeable deleted
----before a batch flush cannot cause a stale deref. locationId is the owning placeable's stable unique id
----(nil for a not-yet-synchronized placeable, or an empty id, both normalized to nil). locationName prefers
----the production's own name, falling back to the owning placeable's name -- read defensively (rather than
----via the production's own name accessor, which can raise when its owning placeable is absent), so re-audit
----here if that naming behavior changes. A locationName of
----nil (neither name present) is an accepted degrade.
+---Resolve a production's WHERE (location) to its owning-placeable id + a display-name snapshot. Pure and
+---raise-free by construction - it runs inside an overwritten payout function, where a raise would break the
+---sale - so every access is type()/callability-guarded and there is no pcall. Returns two plain-string
+---snapshots with no reference to the placeable, so a placeable deleted before a batch flush cannot cause a
+---stale deref. locationId is the owning placeable's unique id (nil when absent or empty). locationName
+---prefers the production's own name, else the owning placeable's name, read as fields rather than via the
+---production's name accessor, which can raise without an owning placeable. A nil locationName is accepted.
 ---@param production table|nil the ProductionPoint instance
 ---@return string|nil locationId the owning placeable's unique id (nil when absent / not-yet-saved / empty)
 ---@return string|nil locationName the production name, else the owning placeable name, else nil
@@ -1148,15 +1086,13 @@ function RmTransactionLog.buildProductionDirectSellContext(production, fillTypeI
     }
 end
 
----Body seam called once per output, immediately before that output's money credit: stash its subject +
----the production location as the pending context for the credit that follows in the same synchronous stack.
----Leak-guarded on the owning farm (nil/0 -> skip arming): a credit for farm 0 (spectator/unknown) early-
----returns without changeBalance, so an armed context would leak onto the NEXT server transaction. ownerFarmId
----is a per-production field, constant across the payout loop, so the guard is all-or-nothing within a call.
----A nonzero ownerFarmId whose farm is not registered (getFarmById nil - a mid-deletion race, or a reserved
----id) is NOT caught here; addMoney likewise early-returns without changeBalance, leaving the same bounded,
----self-healing residual the sibling capture hooks carry (the next authoritative credit overwrites the holder).
----Server-authority is enforced once, at setPendingContext (g_server-guarded) -- no duplicate guard here.
+---Body seam called once per output, immediately before that output's money credit: stash its subject + the
+---production location as the pending context for the credit that follows in the same synchronous stack.
+---Leak-guarded on the owning farm (nil/0 -> skip): a credit for farm 0 (spectator/unknown) changes no
+---balance, so an armed context would leak onto the next server transaction. ownerFarmId is constant across
+---the payout loop, so the guard is all-or-nothing within a call. A nonzero ownerFarmId with no registered farm
+---(a mid-deletion race, or a reserved id) is not caught here; it leaves the same bounded, self-healing
+---residual the sibling capture hooks carry. Server authority is enforced once, at setPendingContext.
 ---@param production table the ProductionPoint instance (the overwritten self)
 ---@param fillTypeIndex number|nil the output fill type's runtime index
 function RmTransactionLog.armProductionDirectSellContext(production, fillTypeIndex)
@@ -1170,10 +1106,9 @@ function RmTransactionLog.armProductionDirectSellContext(production, fillTypeInd
         RmTransactionLog.buildProductionDirectSellContext(production, fillTypeIndex))
 end
 
--- Map a produced fill type to its income ledger category (observable: products post as sold-products, BGA
--- feedstock as BGA income, and everything else as generic harvest income; the product check takes
--- precedence). This reproduces base classification, so the category read intentionally carries the base
--- game's own runtime assumption (it is NOT independently hardened -- that would diverge from base behavior).
+-- Map a produced fill type to its income ledger category: products post as sold-products, BGA feedstock as
+-- BGA income, everything else as generic harvest income; the product check takes precedence. Mirrors the
+-- unmodded classification, so the category read is deliberately not hardened (that would change behavior).
 local function classifyProductionIncome(outputType)
     if g_fillTypeManager:getIsFillTypeInCategory(outputType, "PRODUCT") then
         return MoneyType.SOLD_PRODUCTS
@@ -1191,12 +1126,11 @@ local function armAndPostDirectSale(production, outputType, payout, ledgerType)
     production.mission:addMoney(payout, production.ownerFarmId, ledgerType, true)
 end
 
----Overwrite of ProductionPoint:updateBalaceDirectlySoldOutputs (base name kept so the wrap targets the real
----method). Reimplements the observable behavior: for an owned, server-side production, pay out every fill
----type queued for direct sale at its full per-liter price, classify each into its income ledger, credit it,
----and reset that queued amount to zero (a value assignment, which is safe while iterating). The one added
----behavior is arming each output's subject + the production location immediately before its credit.
----superFunc is intentionally unused -- tagging each per-output credit requires reimplementing the loop.
+---Overwrite of ProductionPoint:updateBalaceDirectlySoldOutputs (the method's own spelling, so the wrap
+---targets it). Reimplements the observable behavior: for an owned, server-side production, pay out every
+---fill type queued for direct sale at its full per-liter price, classify each into its income ledger, credit
+---it, and reset that queued amount to zero (a value assignment, safe while iterating). The one added behavior
+---is arming each output's subject + the production location immediately before its credit. superFunc is unused.
 ---@param self table the ProductionPoint instance
 ---@param superFunc function the wrapped original (unused)
 function RmTransactionLog.overwriteUpdateBalaceDirectlySoldOutputs(self, superFunc, ...)
@@ -1211,14 +1145,12 @@ function RmTransactionLog.overwriteUpdateBalaceDirectlySoldOutputs(self, superFu
     end
 end
 
----Overwrite of ProductionPoint:directlySellOutputs. Reimplements the observable behavior: for each output
----configured for direct sale, sell the amount currently in storage at the direct-sale discounted per-liter
----price, post it as sold-products income, and empty that output's storage. Outputs holding nothing are
----skipped. The one added behavior is arming each sold output's subject + the production location immediately
----before its credit -- placed INSIDE the positive-amount branch, so an empty output never leaves an
----unconsumed armed context. There is deliberately no owned/server guard in this body -- this path is only
----reached for owned, server-side productions, so a guard here would be redundant; superFunc is unused (full
----reimplementation).
+---Overwrite of ProductionPoint:directlySellOutputs. Reimplements the observable behavior: for each output set
+---to direct sale, sell the amount in storage at the discounted direct-sale per-liter price, post it as
+---sold-products income, and empty that output's storage; empty outputs are skipped. The one added behavior is
+---arming each sold output's subject + the production location before its credit, inside the positive-amount
+---branch, so an empty output never leaves an unconsumed armed context. Deliberately no owned/server guard is
+---added here; superFunc is unused (full reimplementation).
 ---@param self table the ProductionPoint instance
 ---@param superFunc function the wrapped original (unused)
 function RmTransactionLog.overwriteDirectlySellOutputs(self, superFunc, ...)
@@ -1294,15 +1226,12 @@ function RmTransactionLog.installProductionDirectSellHooks()
 end
 
 -- ============================================================
--- Production running-cost location capture (TL-46): a guarded PREPEND on ProductionPoint.claimProductionCosts.
--- The per-production running cost (MoneyType.PRODUCTION_COSTS, claimed ~hourly) has no fillType, so this arms
--- the owning production's LOCATION only (WHERE) via setPendingContext immediately before the single addMoney,
--- so the already-appended changeFarmBalance consumes it and the productionCosts row carries the production. A
--- PREPEND (not an overwrite like TL-28's per-output loop) fits because claimProductionCosts has a SINGLE
--- guarded addMoney and its return is unused; arming-only cannot drift from a base body change, only a rename.
--- REUSES resolveProductionLocation (TL-28). Subject stays nil (a running cost has no fillType). The OTHER
--- productionCosts source (auto-deliver transfer costs in ProductionChainManager:distributeGoods) credits inside
--- a loop -> out of scope (a separate backlog), so those stay unattributed.
+-- Production running-cost location capture: a guarded PREPEND on ProductionPoint.claimProductionCosts. The
+-- per-production running cost (MoneyType.PRODUCTION_COSTS, roughly hourly) has no fillType, so this arms the
+-- production's LOCATION only (WHERE) via setPendingContext before the charge, so changeFarmBalance consumes
+-- it and the productionCosts row carries the production. A prepend (not an overwrite like the direct-sell
+-- loop) fits because each call makes at most one charge and its return is unused. Reuses
+-- resolveProductionLocation. Production transfer costs from automatic delivery stay unattributed.
 -- ============================================================
 
 -- One-shot install guard: set true once the prepend is wrapped, so a second install call (a stray re-source
@@ -1310,32 +1239,24 @@ end
 -- absent at first call leaves it false so a later call re-wraps (NO permanent lockout).
 RmTransactionLog.productionClaimCostHookInstalled = false
 
----Prepend callback for ProductionPoint.claimProductionCosts, invoked BEFORE the base runs: arm the owning
----production's LOCATION (WHERE only -- a running cost has no fillType, so no subject) as the pending context
----for the (negative) money charge that follows in the same synchronous stack, so the already-appended
----changeFarmBalance consumes it and the productionCosts row carries the production. RAISE-FREE: every read is
----type()-guarded (no pcall), because a raise in the prepend would break the real charge.
+---Prepend callback for ProductionPoint.claimProductionCosts, invoked before the base runs: arm the owning
+---production's LOCATION (no subject; a running cost has no fillType) as the pending context for the charge
+---that follows in the same synchronous stack. Raise-free: every read is type()-guarded (no pcall), because a
+---raise in the prepend would break the real charge.
 ---
----Arm IFF the charge will actually happen: gate on the PER-INSTANCE fields the charge itself depends on
----(production.isOwned AND production.isServer AND 0 < production.productionCostsToClaim), NOT the global
----g_server -- so the armed context is consumed by the immediately-following credit and never leaks. The
----pending-balance field still holds its amount when the prepend runs (it is cleared as the charge is taken).
----claimProductionCosts runs ~hourly per production and mostly does NOT charge; an unconditional arm would leak
----a location onto the next unrelated changeBalance.
+---Arm only when a charge will happen: gate on the per-instance fields the charge depends on (isOwned,
+---isServer, 0 < productionCostsToClaim), not the global g_server, so the context is consumed by the
+---following credit. Most calls charge nothing; an unconditional arm would leak a location onto the next
+---unrelated changeBalance.
 ---
----Then leak-guard the owner farm with changeFarmBalance's EXACT reject range (type ~= number / <= 0 / > MAX --
----covers spectator 0, guided-tour 14, invalid 15), as the TL-27 BuyingStation capture hook also replicates:
----addMoney does not credit changeBalance for such a farm, so arming for it would leak. A valid-range but
----not-yet-registered id (getFarmById nil -- a mid-deletion race) is NOT caught here; that charge likewise never
----reaches changeBalance, leaving the same bounded, self-healing residual armProductionDirectSellContext
----documents (the next authoritative credit overwrites the holder).
----Server-authority is enforced ONCE, at setPendingContext (g_server-guarded) -- no duplicate guard here.
+---Then leak-guard the owner farm with changeFarmBalance's reject range (type ~= number / <= 0 / > MAX),
+---which covers spectator 0 and the reserved ids: no balance changes for such a farm, so arming would leak.
+---A valid-range but unregistered id (a mid-deletion race) is not caught; it leaves the same bounded,
+---self-healing residual armProductionDirectSellContext documents. Authority is enforced at setPendingContext.
 ---@param production table|nil the ProductionPoint instance (self; the prepend forwards it)
 function RmTransactionLog.armProductionClaimCostContext(production, ...)
-    -- Arm only when the charge will actually happen, reading the PER-INSTANCE fields the charge depends on (NOT
-    -- global g_server): an owned, server-side production with a positive pending running-cost balance. That
-    -- pending balance is cleared as the charge is taken, so reading it here (before the charge) still sees the
-    -- amount that will be charged.
+    -- Arm only when the charge will happen, reading the per-instance fields it depends on (not global
+    -- g_server): an owned, server-side production with a positive pending running-cost balance.
     if not (type(production) == "table"
         and production.isOwned
         and production.isServer
@@ -1343,9 +1264,9 @@ function RmTransactionLog.armProductionClaimCostContext(production, ...)
         and production.productionCostsToClaim > 0) then
         return
     end
-    -- Leak guard: mirror changeFarmBalance's reject range EXACTLY (type-guarded <= 0 OR > MAX_NUM_FARMS), so a
-    -- spectator (farm 0) / reserved (14/15) / invalid / non-number owner -- none actually credited -- cannot
-    -- arm a leak. ownerFarmId is a per-production field, constant across the single charge, so all-or-nothing.
+    -- Leak guard: mirror changeFarmBalance's reject range exactly (type-guarded <= 0 OR > MAX_NUM_FARMS), so a
+    -- spectator / reserved / invalid / non-number owner - none credited - cannot arm a leak. ownerFarmId is a
+    -- per-production field, constant across the single charge, so this is all-or-nothing.
     local ownerFarmId = production.ownerFarmId
     if type(ownerFarmId) ~= "number" or ownerFarmId <= 0 or ownerFarmId > FarmManager.MAX_NUM_FARMS then
         return
@@ -1380,18 +1301,15 @@ function RmTransactionLog.installProductionClaimCostHook()
 end
 
 -- ============================================================
--- BuyingStation input-purchase subject capture (TL-27): a RETURN-PRESERVING capture wrap on
--- BuyingStation.addFillLevelToFillableObject (the mod's SECOND overwrittenFunction site, after TL-28). Arms
--- the purchased fillType as the subject BEFORE the engine credits the (negative) money, then forwards to the
--- base and RETURNS its result -- resolves the fillType to {subjectId=fillType.name, subjectName=fillType.title,
--- subjectKind="fillType"} and stashes it via setPendingContext so the already-appended changeFarmBalance
--- consumes it and the input purchase's row (batchable purchaseFuel/purchaseSeeds/purchaseFertilizer/
--- purchaseWater/other) carries the fill type. This uses Utils.overwrittenFunction rather than a bare
--- Utils.prependedFunction because this method's return value is load-bearing -- the game uses it to keep a
--- fill going, and a return-discarding wrapper makes the fill stop after one tick (observed in-game) --
--- see wrapBuyingStationFill. Subject ONLY -- location is out of scope (no input-purchase location ticket
--- exists). FillTrigger (public gas stations) and the AI-helper input paths are deferred: each credits inside a
--- loop or per frame, needing a full reimplementation (see the TL-27 spec's Never section).
+-- BuyingStation input-purchase subject capture: a return-preserving capture wrap on
+-- BuyingStation.addFillLevelToFillableObject. Arms the purchased fillType as the subject before the money is
+-- charged, then forwards to the base and returns its result - resolving the fillType to
+-- {subjectId=fillType.name, subjectName=fillType.title, subjectKind="fillType"} via setPendingContext, so
+-- changeFarmBalance consumes it and the input purchase's batchable row carries the fill type. Uses
+-- Utils.overwrittenFunction, not a bare prepend, because the method's return value is load-bearing: a
+-- return-discarding wrapper makes the fill stop after one tick (observed in-game) - see wrapBuyingStationFill.
+-- Subject only; no location. Fill triggers (public gas stations) and AI-helper input paths are not captured:
+-- each credits inside a loop or per frame.
 -- ============================================================
 
 -- One-shot install guard: set true once the capture wrap is installed, so a second install call (a stray
@@ -1400,48 +1318,36 @@ end
 -- target absent at first call leaves it false so a later call re-wraps (NO permanent lockout).
 RmTransactionLog.buyingStationHookInstalled = false
 
----Capture callback for BuyingStation.addFillLevelToFillableObject, invoked by wrapBuyingStationFill BEFORE the
----base runs: resolve the purchased fillType (WHAT) and stash it as the pending subject for the (negative)
----money charge that follows in the same synchronous stack, so the already-appended changeFarmBalance consumes
----it and the input-purchase row carries the fill type. PURE arming -- it sets context and returns nothing; the
----wrap forwards the base's return (see wrapBuyingStationFill). Subject ONLY -- location is deliberately not set
----(out of scope; no input-purchase location ticket exists). The signature mirrors the base method's params
----(self first -- it is a colon method), so fillTypeIndex is read positionally (4th incl. self).
+---Capture callback for BuyingStation.addFillLevelToFillableObject, invoked by wrapBuyingStationFill before the
+---base runs: resolve the purchased fillType (WHAT) and stash it as the pending subject for the charge that
+---follows in the same synchronous stack. Pure arming - it returns nothing; the wrap forwards the base's
+---return. Subject only; no location. The signature mirrors the method's params (self first), so
+---fillTypeIndex is read positionally (4th incl. self).
 ---
----RAISE-FREE: every read is type()/callability-guarded (no pcall), because a raise in the capture would break
----the real purchase. The FillType.UNKNOWN compare is raise-safe: type(FillType)=="table" is checked first, so
----an absent FillType (odd load order) can never be dereferenced (the mod holds no other FillType.* reference).
+---Raise-free: every read is type()/callability-guarded (no pcall), because a raise would break the purchase.
+---type(FillType)=="table" is checked before the FillType.UNKNOWN compare, so an absent FillType is never indexed.
 ---
----Leak guard (SOLE early-returns): replicate the base's own entry guard from ENTRY-KNOWABLE params (a nil
----fillableObject / UNKNOWN or nil fillTypeIndex / zero fillDelta / nil toolType make the base return 0 without
----crediting), using a stricter type(fillableObject)~="table" since we call :getOwnerFarmId() on it; then skip
----when getOwnerFarmId() is outside changeFarmBalance's valid range (type~="number" or <=0 or
---- > FarmManager.MAX_NUM_FARMS -- mirrors that guard EXACTLY, BROADER than the SellingStation hook's ==0, so a
----negative / reserved (14/15) / >MAX / non-number id cannot arm a leak: a spectator (farm 0) or an
----unknown/invalid farm is never actually credited (the money never reaches changeBalance), so arming context
----for it would leak onto the next txn). Two OTHER conditions are NOT
----entry-knowable, so a topped-off tank or a broke farm (both common in play) arms context with no charge,
----mis-attributing the fill type to EXACTLY ONE subsequent authoritative transaction. changeFarmBalance clears
----the holder on every call, bounding this to one row; it is the same REAL, bounded residual TL-23 accepted --
----not "self-healing".
+---Leak guard (sole early returns): skip the no-charge calls knowable at entry (nil fillableObject, UNKNOWN or
+---nil fillTypeIndex, zero fillDelta, nil toolType), then skip an owner farm outside changeFarmBalance's valid
+---range (type ~= number / <= 0 / > FarmManager.MAX_NUM_FARMS), so a spectator, reserved or invalid id cannot
+---arm a leak. A topped-off tank or a broke farm is not knowable at entry, so it arms context with no charge
+---and mis-attributes the fill type to exactly one later transaction (changeFarmBalance clears the holder on
+---every call) - a real, bounded residual.
 ---
----Server-authority is enforced ONCE, at setPendingContext (g_server-guarded) -- deliberately NO duplicate
----g_server guard here, so a client-side capture is a harmless read that no-ops at the setter. Past the leak
----guard the callback ALWAYS sets once (possibly all-nil): an all-nil set is harmless -- changeFarmBalance
----consumes+clears on every authoritative call, so it behaves exactly like no set. The subject degrades to nil
----on a nil index / absent/methodless g_fillTypeManager / non-table desc; a nil .name or .title nil-normalizes
----that field INDEPENDENTLY downstream.
+---Server authority is enforced once, at setPendingContext, so a client-side capture is a harmless read. Past
+---the leak guard the callback always sets once (possibly all-nil, which is harmless). The subject degrades to
+---nil on an unresolvable fillType; a nil .name or .title nil-normalizes that field independently.
 ---@param buyingStation table|nil the BuyingStation instance (self; unused -- present to mirror the signature)
 ---@param fillableObject table|nil the object being filled (:getOwnerFarmId gives the charged farm)
 ---@param fillUnitIndex number|nil the target fill unit (unused; present to mirror the signature)
 ---@param fillTypeIndex number|nil the purchased fillType's runtime index
----@param fillDelta number|nil the requested fill amount (entry guard: base no-ops on 0)
+---@param fillDelta number|nil the requested fill amount (entry guard: skipped on 0)
 ---@param fillInfo any the fill info (unused; present to mirror the signature)
----@param toolType number|nil the tool type (entry guard: base no-ops on nil)
+---@param toolType number|nil the tool type (entry guard: skipped on nil)
 function RmTransactionLog.captureBuyingStationFillContext(buyingStation, fillableObject, fillUnitIndex,
         fillTypeIndex, fillDelta, fillInfo, toolType, ...)
-    -- Leak guard (SOLE early-returns): replicate the base's entry guard from entry-knowable params, then the
-    -- farmId range. FillType.UNKNOWN compared raise-safely (FillType may be absent under odd load orders).
+    -- Leak guard (sole early returns): skip the no-charge cases knowable at entry, then the farmId range.
+    -- FillType.UNKNOWN compared raise-safely (FillType may be absent under odd load orders).
     if type(fillableObject) ~= "table" or fillTypeIndex == nil
         or (type(FillType) == "table" and fillTypeIndex == FillType.UNKNOWN)
         or fillDelta == 0 or toolType == nil then
@@ -1507,14 +1413,12 @@ function RmTransactionLog.wrapBuyingStationFill(self, superFunc, ...)
     return superFunc(self, ...)
 end
 
----Install the BuyingStation.addFillLevelToFillableObject capture wrap ONCE, at file scope. Idempotent +
----presence-guarded, NO permanent lockout: reads BuyingStation from _G at call time and sets the install flag
----only AFTER wrapping (the TL-24 installer discipline), so a target absent at first call is still wrapped on a
----later call; a second call once wrapped is a silent no-op. Logs a WARNING and skips when the target is
----absent (empty-degrade: the mod still loads; input purchases just record a nil subject). BuyingStation is a
----core base-game global defined during engine script load, so the lockout is theoretical -- but no-lockout is
----the repo's preferred form. Uses Utils.overwrittenFunction (RETURN-PRESERVING), NOT prependedFunction -- see
----wrapBuyingStationFill for why the base's return must be forwarded.
+---Install the BuyingStation.addFillLevelToFillableObject capture wrap ONCE, at file scope. Idempotent and
+---presence-guarded with no permanent lockout: reads BuyingStation from _G at call time and sets the install
+---flag only after wrapping, so a target absent at first call is still wrapped later; a second call once
+---wrapped is a silent no-op. Logs a WARNING and skips when the target is absent (the mod still loads; input
+---purchases record a nil subject). Uses Utils.overwrittenFunction (return-preserving), not
+---prependedFunction; see wrapBuyingStationFill for why the base's return must be forwarded.
 ---@return boolean installedThisCall true if this call wrapped the method, false if already installed or skipped
 function RmTransactionLog.installBuyingStationCaptureHook()
     if RmTransactionLog.buyingStationHookInstalled then
@@ -1533,17 +1437,13 @@ function RmTransactionLog.installBuyingStationCaptureHook()
 end
 
 -- ============================================================
--- Husbandry auto-water subject + location capture (TL-45 subject / TL-47 location): the mod's FIRST
--- SPEC-REGISTERED overwrite. Automatic water supply for an animal husbandry charges MoneyType.PURCHASE_WATER
--- on each HOURLY feeding sweep (PlaceableHusbandryWater:updateFeeding, when spec.automaticWaterSupply is on),
--- recording neither WHAT nor WHERE. This arms subject = WATER (from spec.fillType) AND location = the owning
--- husbandry as ONE pending context immediately before forwarding to the base, so the base's own addMoney ->
--- changeFarmBalance consumes it and the (batchable purchaseWater) row carries both dimensions. Because
--- updateFeeding is a SPEC-OVERWRITTEN function (registered via SpecializationUtil.registerOverwrittenFunction,
--- NOT a plain class method like TL-27/28), the hook installs by APPENDING to
--- PlaceableHusbandryWater.registerOverwrittenFunctions and registering our RAW hook there (see
--- installHusbandryWaterCaptureHook). The other three deferred TL-45 sites (Motorized fuel, Sprayer market-buy,
--- SowingMachine seeds) each need a full body reimplementation and stay deferred.
+-- Husbandry auto-water subject + location capture. Automatic water supply for an animal husbandry charges
+-- MoneyType.PURCHASE_WATER on the hourly feeding update, recording neither WHAT nor WHERE. This arms subject =
+-- the husbandry's water fill type and location = the husbandry as one pending context immediately before
+-- forwarding to the base, so changeFarmBalance consumes it and the batchable purchaseWater row carries both.
+-- updateFeeding is a specialization-registered function, not a plain class method, so the hook is registered
+-- through PlaceableHusbandryWater.registerOverwrittenFunctions (see installHusbandryWaterCaptureHook). Other
+-- automatic in-vehicle purchases are not captured.
 -- ============================================================
 
 -- One-shot install guard: set true once our appended registrar is added to registerOverwrittenFunctions, so a
@@ -1552,14 +1452,13 @@ end
 -- a later call re-wraps (NO permanent lockout).
 RmTransactionLog.husbandryWaterHookInstalled = false
 
----Resolve an animal husbandry's WHERE (location) to a placeable id + display-name snapshot. PURE and
----RAISE-FREE BY CONSTRUCTION -- this runs inside the updateFeeding overwrite, and a raise there would break
----animal feeding -- so every access is type()/callability-guarded and there is NO pcall. Returns two VALUE
----snapshots (plain strings copied at call time, retaining NO reference to the placeable), so a placeable
----deleted before the batch flush cannot cause a stale deref. Unlike resolveSellingStationLocation /
----resolveProductionLocation the placeable IS `self` (the husbandry itself), so there is no owningPlaceable
----indirection; and Placeable:getName() returns only the usually-nil player-set custom name, so the name falls
----back to self.storeItem.name (the shop name, e.g. "Cow Barn") to give an un-renamed barn a readable WHERE.
+---Resolve an animal husbandry's WHERE (location) to a placeable id + display-name snapshot. Pure and
+---raise-free by construction - it runs inside the updateFeeding overwrite, where a raise would break animal
+---feeding - so every access is type()/callability-guarded and there is no pcall. Returns two plain-string
+---snapshots with no reference to the placeable, so a placeable deleted before the batch flush cannot cause a
+---stale deref. Here the placeable is `self`, so there is no owningPlaceable indirection; getName() gives only
+---the player-set custom name (usually nil), so the name falls back to storeItem.name (the shop name, e.g.
+---"Cow Barn").
 ---@param placeable table|nil the husbandry placeable (self)
 ---@return string|nil locationId the placeable's uniqueId (nil when absent / not-yet-saved / empty)
 ---@return string|nil locationName the custom name, else the shop name, else nil
@@ -1577,7 +1476,7 @@ function RmTransactionLog.resolveHusbandryLocation(placeable)
     end
 
     local locationName = nil
-    -- Primary: the player-set custom name (Placeable:getName() -> self.nameCustom, usually nil).
+    -- Primary: the player-set custom name (Placeable:getName(), usually nil).
     if type(placeable.getName) == "function" then
         local name = placeable:getName()
         if type(name) == "string" and name ~= "" then
@@ -1630,25 +1529,20 @@ function RmTransactionLog.buildHusbandryWaterContext(placeable, spec)
     }
 end
 
----Arm the pending context for a husbandry auto-water charge, IFF the base will actually charge. Reads the
----PER-INSTANCE spec fields the charge itself depends on -- self.isServer AND type(spec)=="table" AND
----0 < spec.litersPerHour AND spec.automaticWaterSupply -- NOT the global g_server, so the armed context is
----consumed by the immediately-following credit and never leaks. updateFeeding runs on each hourly feeding
----sweep and mostly does NOT charge (manual water mode, or no thirsty animals -> litersPerHour 0); an
----unconditional arm would leak context onto the next unrelated changeBalance. type(spec)=="table" is proven
----BEFORE any spec. deref (raise-free). Then guard getOwnerFarmId's callability and leak-guard
----self:getOwnerFarmId() with changeFarmBalance's EXACT reject range (type ~= number / <= 0 / > MAX_NUM_FARMS --
----covers spectator 0, reserved 14/15), as the TL-27 BuyingStation and TL-46 claim-cost hooks replicate:
----addMoney does not credit changeBalance for such a farm, so arming for it would leak. A valid-range but
----not-yet-registered id (a mid-deletion race) is NOT caught here; that charge likewise never reaches
----changeBalance, leaving the same bounded, self-healing one-row residual the sibling hooks document. RAISE-FREE
----(no pcall): a raise inside updateFeeding would break animal feeding. Server-authority is enforced ONCE, at
----setPendingContext (g_server-guarded); the self.isServer gate already implies it on the charge path.
+---Arm the pending context for a husbandry auto-water charge, only when a charge will happen. Reads the
+---per-instance fields the charge depends on - self.isServer, a table spec, 0 < spec.litersPerHour and
+---spec.automaticWaterSupply - not the global g_server, so the context is consumed by the following credit.
+---Most feeding updates charge nothing (manual water, or no thirsty animals); an unconditional arm would leak
+---context onto the next unrelated changeBalance. Then leak-guard self:getOwnerFarmId() (callability-guarded)
+---with changeFarmBalance's reject range (type ~= number / <= 0 / > MAX_NUM_FARMS), covering spectator and
+---reserved ids, as the sibling capture hooks do. A valid-range but unregistered id (a mid-deletion race) is
+---not caught; it leaves the same bounded one-row residual. Raise-free (no pcall): a raise would break
+---feeding. Authority is enforced at setPendingContext; the self.isServer gate already implies it.
 ---@param self table the husbandry placeable (the overwritten self)
 function RmTransactionLog.armHusbandryWaterContext(self)
-    -- Arm only when the charge will actually happen, reading the PER-INSTANCE spec fields the charge depends on
-    -- (NOT global g_server): a server-side husbandry in automatic-water mode with thirsty animals
-    -- (litersPerHour > 0). type(self)=="table" leads the chain so self.isServer / self.spec_* cannot raise;
+    -- Arm only when the charge will happen, reading the per-instance spec fields it depends on (not global
+    -- g_server): a server-side husbandry in automatic-water mode with thirsty animals (litersPerHour > 0).
+    -- type(self)=="table" leads the chain so self.isServer / self.spec_* cannot raise;
     -- type(spec)=="table" precedes any spec. deref.
     local spec = (type(self) == "table") and self.spec_husbandryWater or nil
     if not (type(self) == "table"
@@ -1659,9 +1553,9 @@ function RmTransactionLog.armHusbandryWaterContext(self)
         and spec.automaticWaterSupply) then
         return
     end
-    -- Leak guard: mirror changeFarmBalance's reject range EXACTLY (type-guarded <= 0 OR > MAX_NUM_FARMS). A
-    -- spectator (farm 0), reserved (14/15), invalid, or non-number owner -- none actually credited -- cannot
-    -- arm a leak. getOwnerFarmId callability is guarded first so a methodless self degrades, not raises.
+    -- Leak guard: mirror changeFarmBalance's reject range exactly (type-guarded <= 0 OR > MAX_NUM_FARMS). A
+    -- spectator, reserved, invalid, or non-number owner - none credited - cannot arm a leak.
+    -- getOwnerFarmId callability is guarded first so a methodless self degrades, not raises.
     if type(self.getOwnerFarmId) ~= "function" then
         return
     end
@@ -1674,13 +1568,11 @@ function RmTransactionLog.armHusbandryWaterContext(self)
     RmTransactionLog.setPendingContext(RmTransactionLog.buildHusbandryWaterContext(self, spec))
 end
 
----Spec-overwrite hook for PlaceableHusbandryWater:updateFeeding, registered as the RAW function via
----SpecializationUtil.registerOverwrittenFunction (which wraps it with Utils.overwrittenFunction, handing us
----superFunc = the base water-charging updateFeeding). Arms the WATER subject + husbandry location (via
----armHusbandryWaterContext) BEFORE forwarding to the base, then `return superFunc(self, ...)` UNCHANGED --
----updateFeeding returns a feeding `factor` the caller consumes, so a discarded return would corrupt feeding
----(the same load-bearing-return reason TL-27 used overwrittenFunction, not a bare prepend). `...` is always
----empty (base updateFeeding takes no extra args) but is forwarded defensively.
+---Spec-overwrite hook for PlaceableHusbandryWater:updateFeeding, registered raw via
+---SpecializationUtil.registerOverwrittenFunction, which hands it superFunc (the water-charging updateFeeding).
+---Arms the water subject + husbandry location (via armHusbandryWaterContext) before forwarding, then returns
+---superFunc(self, ...) unchanged: updateFeeding returns a feeding factor the caller uses, so a discarded
+---return would corrupt feeding. `...` is forwarded defensively.
 ---@param self table the husbandry placeable
 ---@param superFunc function the base (water-charging) updateFeeding
 ---@return number factor the feeding factor, forwarded unchanged
@@ -1689,28 +1581,21 @@ function RmTransactionLog.hookHusbandryWaterUpdateFeeding(self, superFunc, ...)
     return superFunc(self, ...)
 end
 
----Install the husbandry auto-water capture ONCE, at file scope. Because updateFeeding is a SPEC-OVERWRITTEN
----function, we cannot reassign a plain class field (as TL-27/28 do); instead we APPEND to
----PlaceableHusbandryWater.registerOverwrittenFunctions (via Utils.appendedFunction), so that for every
----husbandry-water TYPE finalized, our appended body registers OUR raw hook onto that type's updateFeeding
----chain via SpecializationUtil.registerOverwrittenFunction. Register the RAW hook (NOT pre-wrapped with
----Utils.overwrittenFunction): registerOverwrittenFunction itself wraps it, handing our hook
----superFunc = the base water-charging updateFeeding; pre-wrapping would double-wrap and execute the water
----charge TWICE per sweep. The chaining precondition holds: registerOverwrittenFunction chains only when the
----type already has functions.updateFeeding, TypeManager:finalizeTypes runs registerFunctions (which populates
----it) as an EARLIER subtask than registerOverwrittenFunctions, and appendedFunction runs the base registrar
----FIRST, then ours -- so at our register call functions.updateFeeding is non-nil and our hook chains correctly
----(see the spec's Design Notes).
+---Install the husbandry auto-water capture ONCE, at file scope. updateFeeding is a specialization-registered
+---function, so instead of reassigning a class field we append to
+---PlaceableHusbandryWater.registerOverwrittenFunctions (via Utils.appendedFunction); for each husbandry-water
+---type, our appended body registers our raw hook on that type's updateFeeding via
+---SpecializationUtil.registerOverwrittenFunction. Register the raw hook, not one pre-wrapped with
+---Utils.overwrittenFunction: the registration wraps it already, and a double wrap would charge water twice
+---per update. Installing before the types are finalized gives every husbandry-water type the hook.
 ---
----Idempotent + presence-guarded, NO permanent lockout: sets the flag only AFTER appending, so a target absent
----at first call is still wrapped on a later call; a second call once appended is a silent no-op. Logs a
+---Idempotent and presence-guarded with no permanent lockout: the flag is set only after appending, so a
+---target absent at first call is still wrapped later; a second call once appended is a silent no-op. Logs a
 ---WARNING and skips when PlaceableHusbandryWater, its registerOverwrittenFunctions,
----SpecializationUtil.registerOverwrittenFunction, Utils.appendedFunction, or Utils.overwrittenFunction is
----absent (degrade-not-break: the mod still loads; husbandry auto-water rows just record no subject/location).
----`Utils.overwrittenFunction` is checked even though this function does not call it directly: the appended
----registrar's `SpecializationUtil.registerOverwrittenFunction` calls it TRANSITIVELY when a type finalizes, so
----gating on it here keeps the "declare installed" promise honest - otherwise a drifted env missing only
----`overwrittenFunction` would report a successful install and then raise mid-finalize (breaking degrade-not-break).
+---SpecializationUtil.registerOverwrittenFunction, Utils.appendedFunction or Utils.overwrittenFunction is
+---absent (the mod still loads; auto-water rows record no subject/location). Utils.overwrittenFunction is
+---checked although this function does not call it: the registration needs it when a type finalizes, so a
+---missing one would otherwise raise after a reported install.
 ---@return boolean installedThisCall true if this call appended the registrar, false if already installed or skipped
 function RmTransactionLog.installHusbandryWaterCaptureHook()
     if RmTransactionLog.husbandryWaterHookInstalled then
@@ -1778,19 +1663,14 @@ function RmTransactionLog.requestSettingChange(id, value)
     end
 end
 
----Server apply (authority-only). ONLY ever entered under g_server ~= nil, which both callers
----guarantee: requestSettingChange's authority branch AND handleSettingChangeRequest (after its master
----gate). FIRST a no-op short-circuit - if value already equals settings:getValue(id), return without
----persisting or broadcasting, because setValue returns true even for the already-current value (no
----equality short-circuit lives in setValue), and a redundant admin click must NOT rewrite the XML nor
----spam every client. Otherwise setValue is the second gate (rejects an unknown id / out-of-range
----value); only on success persist (writeSettings, itself g_server-guarded) and g_server:broadcastEvent
----the new value GLOBALLY - NOT broadcastEventToFarm, since settings are not farm-scoped. This is the
----FIRST direct g_server:broadcastEvent in the mod (the row layer only uses broadcastEventToFarm); it
----is the correct primitive for a global setting (@see Server.broadcastEvent). broadcastEvent defaults
----sendLocal=false, so we mutate local state (setValue) FIRST then broadcast; the host loopback is
----skipped, so the host never re-applies via applySettingFromNetwork. In SP / a listen-host with no
----remote clients the broadcast is a behavioral no-op - SP persists exactly as before.
+---Server apply (authority-only), entered only under g_server ~= nil: from requestSettingChange's authority
+---branch and from handleSettingChangeRequest after its master gate. First a no-op short-circuit: if value
+---already equals settings:getValue(id), return without persisting or broadcasting (setValue returns true
+---even for the current value), so a redundant admin click neither rewrites the XML nor spams every client.
+---Otherwise setValue is the second gate (rejects an unknown id / out-of-range value); only on success persist
+---(writeSettings, itself g_server-guarded) and send the new value to all clients with g_server:broadcastEvent,
+---not broadcastEventToFarm, since settings are not farm-scoped. Local state is set before the broadcast, and
+---the host does not re-apply it via applySettingFromNetwork. In SP the broadcast reaches no one.
 ---@param id string setting id
 ---@param value number the new enum value
 function RmTransactionLog.applySettingAuthoritative(id, value)
@@ -1804,21 +1684,15 @@ function RmTransactionLog.applySettingAuthoritative(id, value)
     end
 end
 
----Server-side request handler - the SINGLE security boundary. Only reachable server-side (the
----connection:getIsServer() == false branch of RmSettingsChangeEvent:run). Guard order mirrors
----onPlayerFarmChanged and is load-bearing: g_server FIRST (getIsUserIdMasterUser asserts server-only,
----so this guard is the invariant that keeps it in-context - a defensive call or a test mock without
----isServer would otherwise raise); then g_currentMission / userManager non-nil (survive teardown - a
----late network event during shutdown is exactly where an unguarded boundary nil-crashes); then resolve
----the user and reject a nil user (unknown / torn-down connection) BEFORE user:getId(); then reject a
----nil userId; then reject (DEBUG log + return) unless the sender is a MASTER USER via
----userManager:getIsUserIdMasterUser(userId). NEVER the broken getIsConnectionMasterUser stub (it
----always returns false) and NEVER Farm:isUserFarmManager.
----There is no master short-circuit for a remote admin the way getHasPlayerPermission has, which is why
----settings uses the direct userId check, not a farm-permission call. On pass, applySettingAuthoritative.
----This is the single boundary for REMOTE (client-origin) requests; the local authority path
----(requestSettingChange under g_server ~= nil) is the trusted machine and applies directly, skipping
----this gate by design (the host is inherently privileged).
+---Server-side request handler - the single security boundary for remote setting changes, reached from
+---RmSettingsChangeEvent:run on the server. Guard order mirrors onPlayerFarmChanged and is load-bearing:
+---g_server first (the master-user check is server-only); then g_currentMission / userManager non-nil (a late
+---network event during shutdown must not nil-crash); then resolve the user and reject a nil user before
+---user:getId(); then reject a nil userId; then reject (DEBUG log + return) unless the sender is a master user
+---via userManager:getIsUserIdMasterUser(userId). Do not use getIsConnectionMasterUser (it does not report
+---master status) or Farm:isUserFarmManager. Settings are not farm-scoped, so this checks the userId directly,
+---not a farm permission. On pass, applySettingAuthoritative. The local authority path (requestSettingChange
+---under g_server ~= nil) is the trusted host and skips this gate by design.
 ---@param connection table the requesting client's connection
 ---@param id string setting id
 ---@param value number the new enum value
@@ -1856,13 +1730,12 @@ function RmTransactionLog.applySettingFromNetwork(id, value)
     RmTransactionLog.refreshSettingsControls()
 end
 
----Send ONE joining connection the CURRENT value of every settings menu item (one RmSettingsChangeEvent
----per MENU_ITEMS id) so its menu shows the truth on join. Guards FIRST - authority (g_server), a
----non-nil connection, and a NON-loopback connection (getIsLocal, the concrete host-skip mirroring
----sendSnapshotToConnection) - then settings non-nil. connection:sendEvent to one resolved connection is
----the base-game single-target idiom (@see FinanceStatsEvent inside sendInitialClientState), NOT the
----per-farm broadcastEventToFarm. Settings are GLOBAL (not farm-scoped), so onSendInitialClientState
----calls this for EVERY joiner incl. a spectator, BEFORE the transaction-snapshot's farm-0 gate.
+---Send ONE joining connection the current value of every settings menu item (one RmSettingsChangeEvent per
+---MENU_ITEMS id) so its menu shows the truth on join. Guards first - authority (g_server), a non-nil
+---connection, and a non-loopback connection (getIsLocal, the same host skip as sendSnapshotToConnection) -
+---then settings non-nil. Uses connection:sendEvent to the one connection, not the per-farm
+---broadcastEventToFarm: settings are global, so onSendInitialClientState calls this for every joiner incl. a
+---spectator, before the transaction snapshot's farm-0 gate.
 ---@param connection table the joining client's connection
 function RmTransactionLog.sendSettingsToConnection(connection)
     if g_server == nil or connection == nil or connection:getIsLocal() then return end
@@ -1939,18 +1812,15 @@ function RmTransactionLog.applyClearAuthoritative()
     g_server:broadcastEvent(RmClearLogEvent.new())
 end
 
----Server-side request handler - the SINGLE security boundary for REMOTE clears. Only reachable
----server-side (the g_server ~= nil branch of RmClearLogEvent:run). Guard order mirrors the shipped
----siblings handleSettingChangeRequest / onPlayerFarmChanged and is load-bearing: g_server FIRST
----(getIsUserIdMasterUser asserts server-only, so this guard keeps it in-context); then g_currentMission /
----userManager non-nil (survive teardown - a late network event during shutdown is exactly where an
----unguarded boundary nil-crashes); then resolve the user and reject a nil user (unknown / torn-down
----connection) BEFORE user:getId(); then reject a nil userId; then reject (DEBUG + return) unless the sender
----is a MASTER USER via userManager:getIsUserIdMasterUser(userId). NEVER the broken getIsConnectionMasterUser
----stub (unconditional false) and NEVER Farm:isUserFarmManager. A whole-log clear is not farm-scoped, so
----there is no getHasPlayerPermission master short-circuit to lean on the way TL-13's edit does - hence the
----direct userId check. The local authority path (requestClearLog under g_server ~= nil) is the trusted host
----and skips this gate by design.
+---Server-side request handler - the single security boundary for remote clears, reached from
+---RmClearLogEvent:run on the server. Guard order mirrors handleSettingChangeRequest / onPlayerFarmChanged and
+---is load-bearing: g_server first (the master-user check is server-only); then g_currentMission / userManager
+---non-nil (a late network event during shutdown must not nil-crash); then resolve the user and reject a nil
+---user before user:getId(); then reject a nil userId; then reject (DEBUG + return) unless the sender is a
+---master user via userManager:getIsUserIdMasterUser(userId). Do not use getIsConnectionMasterUser (it does not
+---report master status) or Farm:isUserFarmManager. A whole-log clear is not farm-scoped, so this checks the
+---userId directly. The local authority path (requestClearLog under g_server ~= nil) is the trusted host and
+---skips this gate by design.
 ---@param connection table the requesting client's connection
 function RmTransactionLog.handleClearRequest(connection)
     if g_server == nil then return end
@@ -2361,18 +2231,15 @@ function RmTransactionLog.changeFarmBalance(self, amount, moneyType, ...)
     end
 end
 
----Join delivery: on a client finishing its initial sync, send it (TL-14) the current settings -
----GLOBALLY, before the farm gate, so even a spectator's menu shows the truth - then (TL-11) a snapshot
----of ONLY its own farm's history. Appended to FSBaseMission.sendInitialClientState (server-side; the
----base game resolves `farm` via getFarmForUniqueUserId and passes it in). Skips spectator farm 0 for
----the TRANSACTION snapshot only (settings still go out), mirroring
----how the base game skips its per-farm finance-stat send for the spectator farm (@see
----FSBaseMission.sendInitialClientState): a joining spectator's client store was already reset to {}
----by loadFromXMLFile before the client's g_server bail, so there is nothing to clear. The rest
----(mission present, nil / loopback connection) is guarded in sendSnapshotToConnection.
+---Join delivery: when a client finishes its initial sync, send it the current settings - globally, before
+---the farm gate, so even a spectator's menu shows the truth - then a snapshot of only its own farm's history.
+---Appended to FSBaseMission.sendInitialClientState (server-side), which receives the joiner's `farm`. Skips
+---spectator farm 0 for the transaction snapshot only (settings still go out): a joining spectator's client
+---store is already empty (reset on load), so there is nothing to clear. The rest (mission present, nil /
+---loopback connection) is guarded in sendSnapshotToConnection.
 ---@param self table the FSBaseMission instance (appended-hook receiver; unused)
 ---@param connection table the joining client's connection
----@param user table the joining user (base game resolved `farm` from it; unused here)
+---@param user table the joining user (unused here)
 ---@param farm table|nil the user's farm (nil / farmId 0 -> spectator, no snapshot)
 function RmTransactionLog.onSendInitialClientState(self, connection, user, farm)
     if g_server == nil then return end
@@ -2383,17 +2250,12 @@ function RmTransactionLog.onSendInitialClientState(self, connection, user, farm)
     RmTransactionLogSync.sendSnapshotToConnection(connection, farm.farmId)
 end
 
----Farm-switch resync (TL-11): on PLAYER_FARM_CHANGED, re-send the switcher's connection a snapshot
----of the NEW farm's history so its client REPLACEs (dropping the old farm's rows). Subscribed on the
----server in loadMap. The message fires on BOTH sides, so guard g_server first. Unlike the join hook
----this does NOT gate farm 0 -- a switch to spectator sends an EMPTY snapshot to CLEAR the old
----farm's rows the store still holds. Defensive lifecycle guards: g_currentMission + userManager (no
----raise during teardown) and player + player.userId. On the SERVER this message is published by
----PlayerSetFarmEvent with a valid Player (userId set, new farmId set BEFORE the publish), so the nil
----guards are cheap defense, not a dropped switch; the nil-player publish is CLIENT-side, ignored by
----the g_server guard. Resolves the connection player.userId -> user -> getConnection();
----sendSnapshotToConnection skips a nil connection / the host loopback.
----Ground truth: @see UserManager.getUserByUserId, @see User.getConnection, @see PlayerSetFarmEvent.
+---Farm-switch resync: on PLAYER_FARM_CHANGED, re-send the switcher's connection a snapshot of the NEW farm's
+---history so its client replaces its rows (dropping the old farm's). Subscribed on the server in loadMap. The
+---message fires on both sides, so guard g_server first. Unlike the join hook this does not gate farm 0 - a
+---switch to spectator sends an empty snapshot to clear the old farm's rows. Defensive guards: g_currentMission
+---+ userManager (no raise during teardown) and player + player.userId, cheap defense on the server. Resolves
+---player.userId -> user -> getConnection(); sendSnapshotToConnection skips a nil connection / the host loopback.
 ---@param self table RmTransactionLog (message-center target)
 ---@param player table the Player that switched farms (player.farmId is the NEW farm)
 function RmTransactionLog.onPlayerFarmChanged(self, player)
@@ -2756,10 +2618,9 @@ RmTransactionLog.installShopSubjectHooks()
 -- degrades to a clean skip + WARNING.
 RmTransactionLog.installProductionDirectSellHooks()
 
--- Production running-cost location capture (TL-46): install the claimProductionCosts prepend once, here at
--- FILE scope (same once-per-process rule as the installers above -- loadMap would stack duplicate prepends),
--- beside the TL-28 direct-sell overwrite installer. Arms LOCATION only (no subject) on the ~hourly running-cost
--- charge; a PREPEND fits because claimProductionCosts has a single guarded addMoney with an unused return.
+-- Production running-cost location capture: install the claimProductionCosts prepend once, here at FILE
+-- scope (same once-per-process rule as the installers above - loadMap would stack duplicate prepends).
+-- Arms LOCATION only (no subject) on the running-cost charge.
 RmTransactionLog.installProductionClaimCostHook()
 
 -- BuyingStation input-purchase subject capture (TL-27): install the addFillLevelToFillableObject capture wrap
@@ -2770,14 +2631,10 @@ RmTransactionLog.installProductionClaimCostHook()
 -- "fillType", location left nil (out of scope).
 RmTransactionLog.installBuyingStationCaptureHook()
 
--- Husbandry auto-water subject + location capture (TL-45 subject / TL-47 location): install the updateFeeding
--- spec-overwrite once, here at FILE scope. The mod's FIRST spec-registered overwrite: it APPENDS to
--- PlaceableHusbandryWater.registerOverwrittenFunctions and registers our RAW hook via
--- SpecializationUtil.registerOverwrittenFunction (NOT a plain class-method reassignment like TL-27/28, and NOT
--- pre-wrapped -- that would charge water twice). Installing at mod-source time (before finalizeTypes schedules
--- its subtasks) ensures our appended registrar is present when the registerOverwrittenFunctions subtask drains,
--- so every finalized husbandry-water TYPE gets our hook. Arms WATER (what) + the owning husbandry (where) on
--- the ~hourly auto-water charge; return-preserving (updateFeeding returns a feeding factor the caller consumes).
+-- Husbandry auto-water subject + location capture: install the updateFeeding spec-overwrite once, here at
+-- FILE scope, so every husbandry-water type finalized afterwards gets our hook (see
+-- installHusbandryWaterCaptureHook). Arms the water subject + the owning husbandry location on the
+-- auto-water charge; return-preserving (updateFeeding returns a feeding factor the caller uses).
 RmTransactionLog.installHusbandryWaterCaptureHook()
 
 -- Savegame persistence: write tl_transactions.xml from inside the game's save.
