@@ -23,10 +23,8 @@
     and client (there is no multiplayer flag gate here), with the shared sync codec
     sourced before the events that delegate their row (de)serialization to it.
 
-    The test runner is dev-only: the scripts/tests symlink is git-untracked and
-    absent from release builds, so the fileExists gate makes one main.lua work in
-    both dev and release. (rmlib/RmLogging.lua, by contrast, is a git-tracked real
-    file that ships in releases, so sourcing it here is always safe.)
+    No test runner is loaded here. (rmlib/RmLogging.lua is a git-tracked real file
+    that ships in releases, so sourcing it here is always safe.)
 
     Author: Ritter
 ]]
@@ -63,11 +61,3 @@ source(modDirectory .. "scripts/events/RmTransactionSnapshotEvent.lua")
 source(modDirectory .. "scripts/events/RmEditCommentEvent.lua")
 source(modDirectory .. "scripts/events/RmSettingsChangeEvent.lua")
 source(modDirectory .. "scripts/events/RmClearLogEvent.lua")
-
--- =============================================================================
--- TESTING (conditional - the tests/ symlink is dev-only, absent in releases)
--- =============================================================================
-local testRunnerPath = modDirectory .. "scripts/tests/RmTestRunner.lua"
-if fileExists(testRunnerPath) then
-    source(testRunnerPath)
-end
